@@ -1,7 +1,6 @@
 /**
- * Multi-QR 3D Spatial Tracker.
- * Maintains stable identities, snappy 60fps adaptive smoothing, velocity-assisted ROI hints,
- * perspective matrix3d rendering, horizontal domain labels, lost-frame grace periods, and freeze mode.
+ * Multi-QR 3D Spatial Tracker with One Euro Filter (1€ Filter) and stale-frame protection.
+ * Eliminates corner quantization wobble when holding steady while keeping near-zero lag during motion.
  */
 
 import {
@@ -17,6 +16,47 @@ const QUAD_BASE_SIZE = 200;
 const HOLD_SOLID_MS = 850;
 const GRACE_TOTAL_MS = 2100;
 const MATCH_MAX_DIST = 280;
+
+/**
+ * 1D One Euro Filter (Casiez et al.) for jitter-free, low-latency spatial tracking.
+ */
+class OneEuro1D {
+  constructor(minCutoff = 1.9, beta = 0.042, dCutoff = 1.0) {
+    this.minCutoff = minCutoff;
+    this.beta = beta;
+    this.dCutoff = dCutoff;
+    this.xPrev = null;
+    this.dxPrev = 0;
+  }
+
+  _alpha(cutoff, dt) {
+    const tau = 1 / (2 * Math.PI * cutoff);
+    return 1 / (1 + tau / dt);
+  }
+
+  reset(x) {
+    this.xPrev = x;
+    this.dxPrev = 0;
+  }
+
+  filter(x, dt) {
+    if (this.xPrev === null) {
+      this.xPrev = x;
+      this.dxPrev = 0;
+      return x;
+    }
+    const safeDt = Math.max(dt, 1 / 240);
+    const dx = (x - this.xPrev) / safeDt;
+    const aD = this._alpha(this.dCutoff, safeDt);
+    const dxHat = aD * dx + (1 - aD) * this.dxPrev;
+    const cutoff = this.minCutoff + this.beta * Math.abs(dxHat);
+    const aX = this._alpha(cutoff, safeDt);
+    const xHat = aX * x + (1 - aX) * this.xPrev;
+    this.xPrev = xHat;
+    this.dxPrev = dxHat;
+    return xHat;
+  }
+}
 
 export class SpatialQrTracker {
   /**
@@ -65,17 +105,17 @@ export class SpatialQrTracker {
   }
 
   /**
-   * Return active track hints for fast 1:1 ROI cropping in the scanner loop.
+   * Return active track hints for fast 1:1 ROI cropping.
    * @param {number} [now]
    */
   getActiveRoiHints(now = performance.now()) {
     const hints = [];
     for (const track of this.tracks.values()) {
       if (now - track.lastSeen > HOLD_SOLID_MS * 1.15) continue;
-      const dtLead = Math.min(0.05, Math.max(0, (now - track.lastSeen) * 0.001));
+      const dtLead = Math.min(0.045, Math.max(0, (now - track.lastCapturedAt) * 0.001));
       const corners = track.targetCorners.map((p) => ({
-        x: p.x + track.vx * dtLead * 0.55,
-        y: p.y + track.vy * dtLead * 0.55,
+        x: p.x + track.vx * dtLead * 0.65,
+        y: p.y + track.vy * dtLead * 0.65,
       }));
       hints.push({
         id: track.id,
@@ -88,10 +128,6 @@ export class SpatialQrTracker {
     return hints;
   }
 
-  /**
-   * Record that an ROI fast pass missed a specific track so its next ROI can widen slightly.
-   * @param {string} trackId
-   */
   markRoiMiss(trackId) {
     const track = this.tracks.get(trackId);
     if (track) {
@@ -100,11 +136,14 @@ export class SpatialQrTracker {
   }
 
   /**
-   * Ingest detections in stage coordinates.
+   * Ingest detections in stage coordinates tagged with their exact video capture timestamp.
+   * Rejects stale discovery frames so slower full-frame scans never pull a QR backward in time.
+   *
    * @param {Array<{ rawValue: string, isInverted?: boolean, cornerPoints: Array<{x: number, y: number}> }>} detections
+   * @param {number} capturedAt - performance.now() when the source video frame was grabbed
    * @param {number} [now]
    */
-  ingest(detections, now = performance.now()) {
+  ingest(detections, capturedAt, now = performance.now()) {
     if (this.frozen) return;
 
     const usedTrackIds = new Set();
@@ -132,15 +171,22 @@ export class SpatialQrTracker {
 
       if (bestTrack) {
         usedTrackIds.add(bestTrack.id);
+
+        // Ignore stale frame positions (e.g. a slower discovery scan finishing after a fresher ROI update)
+        if (capturedAt < bestTrack.lastCapturedAt - 2) {
+          bestTrack.lastSeen = Math.max(bestTrack.lastSeen, now);
+          continue;
+        }
+
         const prevMetrics = quadMetrics(bestTrack.targetCorners);
-        const dtSec = Math.max(0.012, (now - bestTrack.lastSeen) * 0.001);
+        const dtSec = Math.max(0.012, (capturedAt - bestTrack.lastCapturedAt) * 0.001);
         const instVx = (incomingMetrics.cx - prevMetrics.cx) / dtSec;
         const instVy = (incomingMetrics.cy - prevMetrics.cy) / dtSec;
 
-        // Smooth velocity estimate for ROI prediction
-        bestTrack.vx = bestTrack.vx * 0.55 + instVx * 0.45;
-        bestTrack.vy = bestTrack.vy * 0.55 + instVy * 0.45;
+        bestTrack.vx = bestTrack.vx * 0.5 + instVx * 0.5;
+        bestTrack.vy = bestTrack.vy * 0.5 + instVy * 0.5;
         bestTrack.targetCorners = alignCornerRotation(incomingCw, bestTrack.targetCorners);
+        bestTrack.lastCapturedAt = capturedAt;
         bestTrack.lastSeen = now;
         bestTrack.seenCount += 1;
         bestTrack.roiMissCount = 0;
@@ -148,7 +194,7 @@ export class SpatialQrTracker {
           bestTrack.isInverted = Boolean(det.isInverted);
         }
       } else {
-        const track = this._createTrack(raw, incomingCw, Boolean(det.isInverted), now);
+        const track = this._createTrack(raw, incomingCw, Boolean(det.isInverted), capturedAt, now);
         this.tracks.set(track.id, track);
         usedTrackIds.add(track.id);
         this.onFirstSeen?.({ raw: track.raw, parsed: track.parsed });
@@ -156,7 +202,7 @@ export class SpatialQrTracker {
     }
   }
 
-  _createTrack(raw, corners, isInverted, now) {
+  _createTrack(raw, corners, isInverted, capturedAt, now) {
     const id = `qr-${this.nextInstanceSeq++}`;
     const parsed = parseQrPayload(raw);
 
@@ -200,6 +246,14 @@ export class SpatialQrTracker {
     this.layerEl.append(quadEl, captionEl);
 
     const initialCorners = corners.map((p) => ({ x: p.x, y: p.y }));
+    const filters = initialCorners.map((p) => {
+      const fx = new OneEuro1D(1.9, 0.042, 1.0);
+      const fy = new OneEuro1D(1.9, 0.042, 1.0);
+      fx.reset(p.x);
+      fy.reset(p.y);
+      return { fx, fy };
+    });
+
     return {
       id,
       raw,
@@ -208,23 +262,25 @@ export class SpatialQrTracker {
       quadEl,
       captionEl,
       createdAt: now,
+      lastCapturedAt: capturedAt,
       lastSeen: now,
       seenCount: 1,
       roiMissCount: 0,
       vx: 0,
       vy: 0,
+      filters,
       targetCorners: initialCorners,
       displayCorners: initialCorners.map((p) => ({ x: p.x, y: p.y })),
     };
   }
 
   /**
-   * Advance 60fps animation frame: snappy adaptive smoothing, matrix3d update, TTL fade.
+   * Advance 60fps animation frame with One Euro filtering & GPU matrix3d updates.
    * @param {number} dtSec
    * @param {number} [now]
    */
   render(dtSec, now = performance.now()) {
-    const clampedDt = Math.min(Math.max(dtSec, 0.001), 0.1);
+    const clampedDt = Math.min(Math.max(dtSec, 0.004), 0.05);
     const stageW = this.layerEl.clientWidth || 360;
     const stageH = this.layerEl.clientHeight || 560;
 
@@ -241,24 +297,11 @@ export class SpatialQrTracker {
       }
 
       if (!this.frozen) {
-        let maxVertexDelta = 0;
         for (let i = 0; i < 4; i++) {
-          const d = Math.hypot(
-            track.targetCorners[i].x - track.displayCorners[i].x,
-            track.targetCorners[i].y - track.displayCorners[i].y,
-          );
-          if (d > maxVertexDelta) maxVertexDelta = d;
-        }
-
-        // Tiny sub-pixel deadzone prevents stationary shimmer while keeping motion ultra-snappy
-        if (maxVertexDelta >= 0.65) {
-          const speed = maxVertexDelta > 26 ? 38 : maxVertexDelta > 8 ? 26 : 16;
-          const alpha = 1 - Math.exp(-clampedDt * speed);
-
-          for (let i = 0; i < 4; i++) {
-            track.displayCorners[i].x += (track.targetCorners[i].x - track.displayCorners[i].x) * alpha;
-            track.displayCorners[i].y += (track.targetCorners[i].y - track.displayCorners[i].y) * alpha;
-          }
+          const target = track.targetCorners[i];
+          const f = track.filters[i];
+          track.displayCorners[i].x = f.fx.filter(target.x, clampedDt);
+          track.displayCorners[i].y = f.fy.filter(target.y, clampedDt);
         }
       }
 

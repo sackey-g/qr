@@ -1,8 +1,7 @@
 /**
  * Module Web Worker running self-hosted ZXing WASM directly.
- * Supports:
- * - High-sensitivity full/center discovery scans (tuned for tiny/distant QRs on iPhone)
- * - Ultra-fast batched ROI tracking scans (~3-8ms per patch at native 1:1 sensor resolution)
+ * Supports both raw RGBA ArrayBuffer jobs and zero-main-thread-readback ImageBitmap jobs
+ * (via Worker OffscreenCanvas when supported).
  */
 
 import {
@@ -36,12 +35,28 @@ const FULL_OPTIONS = {
 };
 
 let readyPromise = null;
+let offscreen = null;
+let offscreenCtx = null;
 
 function ensureReady() {
   if (!readyPromise) {
     readyPromise = prepareZXingModule({ fireImmediately: true });
   }
   return readyPromise;
+}
+
+function bitmapToImageData(bitmap, width, height) {
+  if (!offscreen) {
+    offscreen = new OffscreenCanvas(width, height);
+    offscreenCtx = offscreen.getContext('2d', { willReadFrequently: true });
+  }
+  if (offscreen.width !== width || offscreen.height !== height) {
+    offscreen.width = width;
+    offscreen.height = height;
+  }
+  offscreenCtx.drawImage(bitmap, 0, 0, width, height);
+  bitmap.close();
+  return offscreenCtx.getImageData(0, 0, width, height);
 }
 
 function formatResults(rawResults) {
@@ -72,7 +87,10 @@ self.addEventListener('message', async (event) => {
   if (msg.type === 'init') {
     try {
       await ensureReady();
-      self.postMessage({ type: 'ready' });
+      const canOffscreen =
+        typeof OffscreenCanvas !== 'undefined' &&
+        Boolean(new OffscreenCanvas(2, 2).getContext('2d'));
+      self.postMessage({ type: 'ready', canOffscreen });
     } catch (err) {
       self.postMessage({ type: 'error', id: msg.id, message: String(err?.message || err) });
     }
@@ -86,7 +104,12 @@ self.addEventListener('message', async (event) => {
 
       for (let i = 0; i < msg.jobs.length; i++) {
         const job = msg.jobs[i];
-        const imageData = new ImageData(new Uint8ClampedArray(job.buffer), job.width, job.height);
+        let imageData;
+        if (job.bitmap) {
+          imageData = bitmapToImageData(job.bitmap, job.width, job.height);
+        } else {
+          imageData = new ImageData(new Uint8ClampedArray(job.buffer), job.width, job.height);
+        }
 
         const options =
           job.mode === 'roi'
@@ -97,7 +120,7 @@ self.addEventListener('message', async (event) => {
                 tryInvert: Boolean(job.isInverted),
                 tryDownscale: false,
                 binarizer: 'LocalAverage',
-                maxNumberOfSymbols: 2,
+                maxNumberOfSymbols: 1,
                 textMode: 'Plain',
               }
             : FULL_OPTIONS;

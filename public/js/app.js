@@ -1,8 +1,10 @@
 /**
  * Main controller.
- * High-resolution rear camera capture (1080p ideal), exact visible-viewport cropping,
- * dual-speed multi-QR detection (1:1 native-res ROI tracking at 30-60Hz + high-res discovery),
- * 3D perspective spatial tracking, hardware/software zoom, hold-to-peek, and freeze.
+ * - Dual independent Worker pipeline: dedicated 30-60Hz 1:1 ROI tracking worker
+ *   + background high-sensitivity discovery worker (zero stutter/cross-blocking)
+ * - Off-main-thread ImageBitmap + OffscreenCanvas capture when supported (with canvas fallback)
+ * - Exact capture timestamps to prevent stale-frame snap-backs
+ * - Site-wide pinch & double-tap zoom lock for iOS Safari
  */
 
 import { QrDetectorEngine } from './detector.js';
@@ -19,8 +21,8 @@ const STORAGE_KEYS = {
   instantOpen: 'qr_instant_open',
 };
 
-// How often to run a full-viewport discovery scan while actively tracking ROIs (ms)
-const DISCOVERY_INTERVAL_MS = 180;
+// Background discovery cadence while actively tracking ROIs (ms) — runs on a separate worker
+const DISCOVERY_INTERVAL_TRACKING_MS = 450;
 const MAX_ROI_TRACKS = 6;
 
 const els = {
@@ -79,7 +81,7 @@ const state = {
 
 const detector = new QrDetectorEngine();
 
-// Reusable offscreen canvas pool (avoids per-frame canvas allocations)
+// Reusable offscreen canvas pool for ROI and fallback discovery
 const fullCanvas = document.createElement('canvas');
 const fullCtx = fullCanvas.getContext('2d', { willReadFrequently: true });
 const roiCanvases = Array.from({ length: MAX_ROI_TRACKS }, () => {
@@ -88,9 +90,10 @@ const roiCanvases = Array.from({ length: MAX_ROI_TRACKS }, () => {
 });
 
 let detectorReadyPromise = null;
+let bitmapCropSupported = true;
 let rafId = 0;
 let lastFrameTime = performance.now();
-let lastDiscoveryTime = 0;
+let lastDiscoveryDispatch = 0;
 let discoveryPassIndex = 0;
 let peekTimer = 0;
 let toastTimer = 0;
@@ -121,17 +124,47 @@ const tracker = new SpatialQrTracker({
 });
 
 /* --------------------------------------------------------------------------
-   Initialization
+   Initialization & Global Zoom Prevention
    -------------------------------------------------------------------------- */
 
 function init() {
   els.toggleInstantOpen.checked = state.instantOpen;
+  disablePageZoom();
   bindEvents();
   startRenderLoop();
 
   detectorReadyPromise = detector.init().catch((err) => {
     console.warn('Detector warmup error:', err);
   });
+}
+
+function disablePageZoom() {
+  // iOS Safari ignores viewport user-scalable=no; block gesture & multi-touch pinch events directly
+  const prevent = (ev) => ev.preventDefault();
+  document.addEventListener('gesturestart', prevent, { passive: false });
+  document.addEventListener('gesturechange', prevent, { passive: false });
+  document.addEventListener('gestureend', prevent, { passive: false });
+
+  document.addEventListener(
+    'touchmove',
+    (ev) => {
+      if (ev.touches && ev.touches.length > 1) {
+        ev.preventDefault();
+      }
+    },
+    { passive: false },
+  );
+
+  // Prevent trackpad / Ctrl+wheel pinch zoom on desktop browsers
+  window.addEventListener(
+    'wheel',
+    (ev) => {
+      if (ev.ctrlKey) {
+        ev.preventDefault();
+      }
+    },
+    { passive: false },
+  );
 }
 
 /* --------------------------------------------------------------------------
@@ -203,7 +236,7 @@ async function startCameraMode() {
     state.frozen = false;
     state.cameraVisible = false;
     state.zoomIndex = 0;
-    lastDiscoveryTime = 0;
+    lastDiscoveryDispatch = 0;
     discoveryPassIndex = 0;
 
     tracker.clear();
@@ -307,9 +340,10 @@ function getEffectiveDigitalZoom() {
 }
 
 /* --------------------------------------------------------------------------
-   High-Frequency Dual-Speed Scan Loop
-   - Fast Path: 1:1 native-res ROI tracking around detected QRs (~30-60Hz)
-   - Discovery Path: Full visible-viewport high-res + 1:1 center micro-QR pass
+   Parallel Dual-Worker Scan Loop
+   - Channel 1 (ROI Worker): runs non-stop at 30-60Hz on tight 1:1 ROI crops
+   - Channel 2 (Discovery Worker): runs independently in background without
+     ever stalling ROI tracking updates
    -------------------------------------------------------------------------- */
 
 function startRenderLoop() {
@@ -317,8 +351,8 @@ function startRenderLoop() {
     const dt = (now - lastFrameTime) * 0.001;
     lastFrameTime = now;
 
-    if (state.active && !state.frozen && !state.sheetOpen && !detector.busy) {
-      runScanStep(now);
+    if (state.active && !state.frozen && !state.sheetOpen) {
+      scheduleScans(now);
     }
 
     tracker.render(dt, now);
@@ -328,7 +362,7 @@ function startRenderLoop() {
   rafId = requestAnimationFrame(tick);
 }
 
-async function runScanStep(now) {
+function scheduleScans(now) {
   const video = els.video;
   if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
     return;
@@ -344,22 +378,23 @@ async function runScanStep(now) {
   const vis = computeVisibleVideoRect(videoW, videoH, stageW, stageH, digitalZoom);
   const roiHints = tracker.getActiveRoiHints(now);
 
-  // Use ultra-fast 1:1 ROI tracking whenever we have active tracks and discovery ran recently
-  const useFastRoi = roiHints.length > 0 && now - lastDiscoveryTime < DISCOVERY_INTERVAL_MS;
+  // 1. Dedicated fast ROI channel — fires every available frame with zero discovery stall
+  if (roiHints.length > 0 && !detector.roiBusy) {
+    runFastRoiPass(video, videoW, videoH, vis, roiHints, now);
+  }
 
-  if (useFastRoi) {
-    await runFastRoiPass(video, videoW, videoH, vis, roiHints);
-  } else {
-    lastDiscoveryTime = now;
-    await runDiscoveryPass(video, videoW, videoH, vis, roiHints.length > 0);
+  // 2. Independent discovery channel — back-to-back when searching, periodic when tracking
+  if (!detector.discoveryBusy) {
+    const shouldDiscover =
+      roiHints.length === 0 || now - lastDiscoveryDispatch >= DISCOVERY_INTERVAL_TRACKING_MS;
+    if (shouldDiscover) {
+      lastDiscoveryDispatch = now;
+      runDiscoveryPass(video, videoW, videoH, vis, roiHints.length > 0, now);
+    }
   }
 }
 
-/**
- * Fast 1:1 native-resolution ROI pass around currently tracked QR codes.
- * Keeps tracking updates near frame-rate (~5-12ms in ZXing WASM on iPhone).
- */
-async function runFastRoiPass(video, videoW, videoH, vis, roiHints) {
+async function runFastRoiPass(video, videoW, videoH, vis, roiHints, capturedAt) {
   const patches = [];
   const patchMeta = new Map();
   const count = Math.min(roiHints.length, MAX_ROI_TRACKS);
@@ -367,7 +402,6 @@ async function runFastRoiPass(video, videoW, videoH, vis, roiHints) {
   for (let i = 0; i < count; i++) {
     const hint = roiHints[i];
 
-    // Map predicted stage corners back to source video pixels
     let minX = Infinity;
     let maxX = -Infinity;
     let minY = Infinity;
@@ -382,8 +416,8 @@ async function runFastRoiPass(video, videoW, videoH, vis, roiHints) {
 
     const boxW = Math.max(24, maxX - minX);
     const boxH = Math.max(24, maxY - minY);
-    const missBoost = 1 + hint.missCount * 0.35;
-    const pad = Math.max(76, Math.max(boxW, boxH) * 0.85) * missBoost;
+    const missBoost = 1 + hint.missCount * 0.4;
+    const pad = Math.max(56, Math.max(boxW, boxH) * 0.65) * missBoost;
 
     const cropX = Math.max(0, Math.floor(minX - pad));
     const cropY = Math.max(0, Math.floor(minY - pad));
@@ -394,8 +428,8 @@ async function runFastRoiPass(video, videoW, videoH, vis, roiHints) {
 
     if (cropW < 32 || cropH < 32) continue;
 
-    // Keep 1:1 native sensor pixels for small/medium QRs; cap only giant close-up QRs at 420px
-    const maxRoiEdge = 420;
+    // 1:1 native pixels for small/medium QRs; cap large close-up QRs at 280px for <3ms decode
+    const maxRoiEdge = 280;
     const scale = Math.min(1, maxRoiEdge / Math.max(cropW, cropH));
     const scanW = Math.max(32, Math.round(cropW * scale));
     const scanH = Math.max(32, Math.round(cropH * scale));
@@ -420,7 +454,7 @@ async function runFastRoiPass(video, videoW, videoH, vis, roiHints) {
   if (!patches.length) return;
 
   try {
-    const batchResults = await detector.detectBatch(patches);
+    const batchResults = await detector.detectRoiBatch(patches);
     if (!batchResults || !state.active || state.frozen) return;
 
     const mapped = [];
@@ -441,22 +475,16 @@ async function runFastRoiPass(video, videoW, videoH, vis, roiHints) {
     }
 
     if (mapped.length) {
-      tracker.ingest(mapped, performance.now());
+      tracker.ingest(mapped, capturedAt, performance.now());
     }
   } catch (err) {
     console.warn('ROI detect error:', err);
   }
 }
 
-/**
- * High-sensitivity discovery pass:
- * - Pass A: Full visible viewport (strictly cropped to stage, up to 1440px long edge)
- * - Pass B (when searching and full frame was downscaled): Center 60% at unscaled 1:1 native sensor resolution
- *   for reading very small / distant QR codes cleanly on iPhone.
- */
-async function runDiscoveryPass(video, videoW, videoH, vis, hasActiveTracks) {
+async function runDiscoveryPass(video, videoW, videoH, vis, hasActiveTracks, capturedAt) {
   const maxVisibleEdge = Math.max(vis.visW, vis.visH);
-  const needsCenterNativePass = !hasActiveTracks && maxVisibleEdge > 920 && discoveryPassIndex % 2 === 1;
+  const needsCenterNativePass = !hasActiveTracks && maxVisibleEdge > 880 && discoveryPassIndex % 2 === 1;
   discoveryPassIndex += 1;
 
   let cropX;
@@ -467,39 +495,56 @@ async function runDiscoveryPass(video, videoW, videoH, vis, hasActiveTracks) {
   let scanH;
 
   if (needsCenterNativePass) {
-    // Center 60% of visible viewport at 1:1 native sensor pixels (zero downscaling!)
+    // Center 60% of visible viewport at 1:1 native sensor pixels for tiny distant QRs
     cropW = Math.min(videoW, vis.visW * 0.6);
     cropH = Math.min(videoH, vis.visH * 0.6);
     cropX = Math.max(0, Math.min(videoW - cropW, vis.visX + (vis.visW - cropW) * 0.5));
     cropY = Math.max(0, Math.min(videoH - cropH, vis.visY + (vis.visH - cropH) * 0.5));
-    const cap = 1080;
+    const cap = 960;
     const scale = Math.min(1, cap / Math.max(cropW, cropH));
     scanW = Math.max(64, Math.round(cropW * scale));
     scanH = Math.max(64, Math.round(cropH * scale));
   } else {
-    // Full visible viewport inside the stage frame (zero wasted off-screen pixels)
+    // Full visible viewport strictly cropped to stage frame
     cropX = Math.max(0, vis.visX);
     cropY = Math.max(0, vis.visY);
     cropW = Math.min(videoW - cropX, vis.visW);
     cropH = Math.min(videoH - cropY, vis.visH);
-    const maxLongEdge = detector.mode === 'native' ? 1440 : 1280;
+    const maxLongEdge = detector.mode === 'native' ? 1280 : 960;
     const scale = Math.min(1, maxLongEdge / Math.max(cropW, cropH));
     scanW = Math.max(64, Math.round(cropW * scale));
     scanH = Math.max(64, Math.round(cropH * scale));
   }
 
-  if (fullCanvas.width !== scanW || fullCanvas.height !== scanH) {
-    fullCanvas.width = scanW;
-    fullCanvas.height = scanH;
+  const sx = Math.floor(cropX);
+  const sy = Math.floor(cropY);
+  const sw = Math.max(32, Math.min(videoW - sx, Math.floor(cropW)));
+  const sh = Math.max(32, Math.min(videoH - sy, Math.floor(cropH)));
+  const meta = { cropX: sx, cropY: sy, cropW: sw, cropH: sh, scanW, scanH };
+
+  let patch = null;
+
+  // Prefer zero-main-thread-readback ImageBitmap transfer when Worker OffscreenCanvas is available
+  if (bitmapCropSupported && detector.canUseBitmapInWorker) {
+    try {
+      const bitmap = await createImageBitmap(video, sx, sy, sw, sh);
+      patch = { bitmap, width: scanW, height: scanH, tag: 'full', mode: 'full' };
+    } catch {
+      bitmapCropSupported = false;
+    }
   }
 
-  fullCtx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, scanW, scanH);
-  const meta = { cropX, cropY, cropW, cropH, scanW, scanH };
+  if (!patch) {
+    if (fullCanvas.width !== scanW || fullCanvas.height !== scanH) {
+      fullCanvas.width = scanW;
+      fullCanvas.height = scanH;
+    }
+    fullCtx.drawImage(video, sx, sy, sw, sh, 0, 0, scanW, scanH);
+    patch = { canvas: fullCanvas, tag: 'full', mode: 'full' };
+  }
 
   try {
-    const batchResults = await detector.detectBatch([
-      { canvas: fullCanvas, tag: 'full', mode: 'full' },
-    ]);
+    const batchResults = await detector.detectDiscoveryBatch([patch]);
     if (!batchResults || !batchResults.length || !state.active || state.frozen) return;
 
     const rawDetections = batchResults[0].results;
@@ -511,7 +556,7 @@ async function runDiscoveryPass(video, videoW, videoH, vis, hasActiveTracks) {
       cornerPoints: det.cornerPoints.map((pt) => mapPatchPointToStage(pt.x, pt.y, meta, vis)),
     }));
 
-    tracker.ingest(mapped, performance.now());
+    tracker.ingest(mapped, capturedAt, performance.now());
   } catch (err) {
     console.warn('Discovery detect error:', err);
   }

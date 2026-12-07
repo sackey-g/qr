@@ -1,68 +1,29 @@
 /**
- * Hybrid QR detector engine supporting single & batched ROI decoding:
- * 1. Native window.BarcodeDetector when 'qr_code' is supported (Android Chrome)
- * 2. Self-hosted ZXing WASM inside a Module Web Worker (iOS Safari & Desktop)
- * 3. Main-thread ZXing WASM fallback if Module Worker fails
+ * Dual-channel hybrid QR detector engine:
+ * - Separate ROI tracking worker and Discovery worker so heavy full-frame discovery scans
+ *   NEVER stall 30-60Hz ROI tracking updates on iPhone Safari!
+ * - Uses native window.BarcodeDetector when supported (Android Chrome),
+ *   and dual self-hosted ZXing WASM Web Workers on iOS Safari / Desktop.
  */
 
-export class QrDetectorEngine {
+class WorkerChannel {
   constructor() {
-    this.mode = 'initializing';
-    this.nativeDetector = null;
     this.worker = null;
-    this.mainReader = null;
+    this.canOffscreen = false;
+    this.busy = false;
     this.pendingId = 0;
     this.pendingResolve = null;
     this.pendingReject = null;
-    this.busy = false;
   }
 
-  async init() {
-    // 1. Prefer native BarcodeDetector when available
-    if ('BarcodeDetector' in window) {
-      try {
-        const formats = await window.BarcodeDetector.getSupportedFormats();
-        if (Array.isArray(formats) && formats.includes('qr_code')) {
-          this.nativeDetector = new window.BarcodeDetector({ formats: ['qr_code'] });
-          this.mode = 'native';
-          return this.mode;
-        }
-      } catch {
-        // Fall through to WASM
-      }
-    }
-
-    // 2. Module Web Worker with self-hosted ZXing WASM
-    try {
-      await this._initWorker();
-      this.mode = 'wasm-worker';
-      return this.mode;
-    } catch {
-      this._terminateWorker();
-    }
-
-    // 3. Main-thread ZXing WASM fallback
-    const zxing = await import('../vendor/zxing/reader/index.js');
-    const wasmUrl = new URL('../vendor/zxing/zxing_reader.wasm', import.meta.url).href;
-    zxing.setZXingModuleOverrides({
-      locateFile(path, prefix) {
-        return path.endsWith('.wasm') ? wasmUrl : prefix + path;
-      },
-    });
-    await zxing.prepareZXingModule({ fireImmediately: true });
-    this.mainReader = zxing.readBarcodesFromImageData;
-    this.mode = 'wasm-main';
-    return this.mode;
-  }
-
-  _initWorker() {
+  init() {
     return new Promise((resolve, reject) => {
       const workerUrl = new URL('./detector-worker.js', import.meta.url);
       const worker = new Worker(workerUrl, { type: 'module' });
       const timeout = setTimeout(() => {
         worker.terminate();
         reject(new Error('Worker init timeout'));
-      }, 8000);
+      }, 9000);
 
       worker.onmessage = (event) => {
         const msg = event.data;
@@ -70,8 +31,9 @@ export class QrDetectorEngine {
         if (msg.type === 'ready') {
           clearTimeout(timeout);
           this.worker = worker;
-          worker.onmessage = (e) => this._handleWorkerMessage(e);
-          worker.onerror = (err) => this._handleWorkerError(err);
+          this.canOffscreen = Boolean(msg.canOffscreen);
+          worker.onmessage = (e) => this._onMessage(e);
+          worker.onerror = (err) => this._onError(err);
           resolve();
         } else if (msg.type === 'error' && !this.worker) {
           clearTimeout(timeout);
@@ -90,10 +52,9 @@ export class QrDetectorEngine {
     });
   }
 
-  _handleWorkerMessage(event) {
+  _onMessage(event) {
     const msg = event.data;
-    if (!msg || !this.pendingResolve) return;
-    if (msg.id !== this.pendingId) return;
+    if (!msg || !this.pendingResolve || msg.id !== this.pendingId) return;
 
     const resolve = this.pendingResolve;
     const reject = this.pendingReject;
@@ -107,7 +68,7 @@ export class QrDetectorEngine {
     }
   }
 
-  _handleWorkerError(err) {
+  _onError(err) {
     if (this.pendingReject) {
       const reject = this.pendingReject;
       this.pendingResolve = null;
@@ -116,47 +77,25 @@ export class QrDetectorEngine {
     }
   }
 
-  _terminateWorker() {
-    if (this.worker) {
-      this.worker.terminate();
-      this.worker = null;
-    }
-  }
-
-  /**
-   * Detect QR codes across a batch of canvas patches.
-   * Each patch: { canvas: HTMLCanvasElement, tag: string, mode: 'full' | 'roi', isInverted?: boolean }
-   * Returns Array<{ tag: string, results: Array<{ rawValue, isInverted, cornerPoints }> }>
-   *
-   * @param {Array<{ canvas: HTMLCanvasElement, tag: string, mode: 'full' | 'roi', isInverted?: boolean }>} patches
-   */
-  async detectBatch(patches) {
-    if (this.busy || !patches.length) return null;
+  async runBatch(patches) {
+    if (this.busy || !this.worker || !patches.length) return null;
     this.busy = true;
     try {
-      if (this.mode === 'native' && this.nativeDetector) {
-        const batchResults = [];
-        for (const p of patches) {
-          const detected = await this.nativeDetector.detect(p.canvas);
-          batchResults.push({
+      const jobs = [];
+      const transferables = [];
+
+      for (const p of patches) {
+        if (p.bitmap) {
+          jobs.push({
             tag: p.tag,
-            results: detected
-              .filter((r) => r && r.rawValue && Array.isArray(r.cornerPoints) && r.cornerPoints.length === 4)
-              .map((r) => ({
-                rawValue: r.rawValue,
-                isInverted: false,
-                cornerPoints: r.cornerPoints.map((pt) => ({ x: pt.x, y: pt.y })),
-              })),
+            mode: p.mode,
+            isInverted: Boolean(p.isInverted),
+            width: p.width,
+            height: p.height,
+            bitmap: p.bitmap,
           });
-        }
-        return batchResults;
-      }
-
-      if (this.mode === 'wasm-worker' && this.worker) {
-        const jobs = [];
-        const transferables = [];
-
-        for (const p of patches) {
+          transferables.push(p.bitmap);
+        } else {
           const ctx = p.canvas.getContext('2d', { willReadFrequently: true });
           const imgData = ctx.getImageData(0, 0, p.canvas.width, p.canvas.height);
           const buffer = imgData.data.buffer;
@@ -170,71 +109,206 @@ export class QrDetectorEngine {
           });
           transferables.push(buffer);
         }
-
-        const id = ++this.pendingId;
-        return await new Promise((resolve, reject) => {
-          this.pendingResolve = resolve;
-          this.pendingReject = reject;
-          this.worker.postMessage({ type: 'detectBatch', id, jobs }, transferables);
-        });
       }
 
-      if (this.mode === 'wasm-main' && this.mainReader) {
-        const batchResults = [];
-        for (const p of patches) {
-          const ctx = p.canvas.getContext('2d', { willReadFrequently: true });
-          const imgData = ctx.getImageData(0, 0, p.canvas.width, p.canvas.height);
-          const options =
-            p.mode === 'roi'
-              ? {
-                  formats: ['QRCode'],
-                  tryHarder: true,
-                  tryRotate: false,
-                  tryInvert: Boolean(p.isInverted),
-                  tryDownscale: false,
-                  binarizer: 'LocalAverage',
-                  maxNumberOfSymbols: 2,
-                  textMode: 'Plain',
-                }
-              : {
-                  formats: ['QRCode'],
-                  tryHarder: true,
-                  tryRotate: true,
-                  tryInvert: true,
-                  tryDownscale: true,
-                  downscaleFactor: 2,
-                  downscaleThreshold: 640,
-                  binarizer: 'LocalAverage',
-                  maxNumberOfSymbols: 10,
-                  textMode: 'Plain',
-                };
-          const raw = await this.mainReader(imgData, options);
-          batchResults.push({
-            tag: p.tag,
-            results: raw
-              .filter((r) => r && r.isValid && r.text && r.position)
-              .map((r) => ({
-                rawValue: r.text,
-                isInverted: Boolean(r.isInverted),
-                cornerPoints: [
-                  { x: r.position.topLeft.x, y: r.position.topLeft.y },
-                  { x: r.position.topRight.x, y: r.position.topRight.y },
-                  { x: r.position.bottomRight.x, y: r.position.bottomRight.y },
-                  { x: r.position.bottomLeft.x, y: r.position.bottomLeft.y },
-                ],
-              })),
-          });
-        }
-        return batchResults;
-      }
-
-      return [];
+      const id = ++this.pendingId;
+      return await new Promise((resolve, reject) => {
+        this.pendingResolve = resolve;
+        this.pendingReject = reject;
+        this.worker.postMessage({ type: 'detectBatch', id, jobs }, transferables);
+      });
     } finally {
       this.busy = false;
     }
   }
 
   dispose() {
-    this._terminateWorker();
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+    }
+  }
+}
+
+export class QrDetectorEngine {
+  constructor() {
+    this.mode = 'initializing';
+    this.nativeDetector = null;
+    this.roiChannel = new WorkerChannel();
+    this.discoveryChannel = new WorkerChannel();
+    this.mainReader = null;
+    this.nativeRoiBusy = false;
+    this.nativeDiscoveryBusy = false;
+    this.mainBusy = false;
+  }
+
+  get roiBusy() {
+    if (this.mode === 'native') return this.nativeRoiBusy;
+    if (this.mode === 'wasm-worker') return this.roiChannel.busy;
+    return this.mainBusy;
+  }
+
+  get discoveryBusy() {
+    if (this.mode === 'native') return this.nativeDiscoveryBusy;
+    if (this.mode === 'wasm-worker') return this.discoveryChannel.busy;
+    return this.mainBusy;
+  }
+
+  get canUseBitmapInWorker() {
+    return (
+      this.mode === 'wasm-worker' &&
+      this.discoveryChannel.canOffscreen &&
+      typeof createImageBitmap === 'function'
+    );
+  }
+
+  async init() {
+    if ('BarcodeDetector' in window) {
+      try {
+        const formats = await window.BarcodeDetector.getSupportedFormats();
+        if (Array.isArray(formats) && formats.includes('qr_code')) {
+          this.nativeDetector = new window.BarcodeDetector({ formats: ['qr_code'] });
+          this.mode = 'native';
+          return this.mode;
+        }
+      } catch {
+        // Fall through to WASM
+      }
+    }
+
+    try {
+      await Promise.all([this.roiChannel.init(), this.discoveryChannel.init()]);
+      this.mode = 'wasm-worker';
+      return this.mode;
+    } catch {
+      this.roiChannel.dispose();
+      this.discoveryChannel.dispose();
+    }
+
+    const zxing = await import('../vendor/zxing/reader/index.js');
+    const wasmUrl = new URL('../vendor/zxing/zxing_reader.wasm', import.meta.url).href;
+    zxing.setZXingModuleOverrides({
+      locateFile(path, prefix) {
+        return path.endsWith('.wasm') ? wasmUrl : prefix + path;
+      },
+    });
+    await zxing.prepareZXingModule({ fireImmediately: true });
+    this.mainReader = zxing.readBarcodesFromImageData;
+    this.mode = 'wasm-main';
+    return this.mode;
+  }
+
+  async detectRoiBatch(patches) {
+    if (this.roiBusy || !patches.length) return null;
+
+    if (this.mode === 'wasm-worker') {
+      return this.roiChannel.runBatch(patches);
+    }
+    if (this.mode === 'native') {
+      this.nativeRoiBusy = true;
+      try {
+        return await this._detectNativeBatch(patches);
+      } finally {
+        this.nativeRoiBusy = false;
+      }
+    }
+    return this._detectMainThreadBatch(patches);
+  }
+
+  async detectDiscoveryBatch(patches) {
+    if (this.discoveryBusy || !patches.length) return null;
+
+    if (this.mode === 'wasm-worker') {
+      return this.discoveryChannel.runBatch(patches);
+    }
+    if (this.mode === 'native') {
+      this.nativeDiscoveryBusy = true;
+      try {
+        return await this._detectNativeBatch(patches);
+      } finally {
+        this.nativeDiscoveryBusy = false;
+      }
+    }
+    return this._detectMainThreadBatch(patches);
+  }
+
+  async _detectNativeBatch(patches) {
+    const batchResults = [];
+    for (const p of patches) {
+      const source = p.bitmap || p.canvas;
+      const detected = await this.nativeDetector.detect(source);
+      if (p.bitmap) p.bitmap.close();
+      batchResults.push({
+        tag: p.tag,
+        results: detected
+          .filter((r) => r && r.rawValue && Array.isArray(r.cornerPoints) && r.cornerPoints.length === 4)
+          .map((r) => ({
+            rawValue: r.rawValue,
+            isInverted: false,
+            cornerPoints: r.cornerPoints.map((pt) => ({ x: pt.x, y: pt.y })),
+          })),
+      });
+    }
+    return batchResults;
+  }
+
+  async _detectMainThreadBatch(patches) {
+    if (this.mainBusy || !this.mainReader) return null;
+    this.mainBusy = true;
+    try {
+      const batchResults = [];
+      for (const p of patches) {
+        const ctx = p.canvas.getContext('2d', { willReadFrequently: true });
+        const imgData = ctx.getImageData(0, 0, p.canvas.width, p.canvas.height);
+        const options =
+          p.mode === 'roi'
+            ? {
+                formats: ['QRCode'],
+                tryHarder: true,
+                tryRotate: false,
+                tryInvert: Boolean(p.isInverted),
+                tryDownscale: false,
+                binarizer: 'LocalAverage',
+                maxNumberOfSymbols: 1,
+                textMode: 'Plain',
+              }
+            : {
+                formats: ['QRCode'],
+                tryHarder: true,
+                tryRotate: true,
+                tryInvert: true,
+                tryDownscale: true,
+                downscaleFactor: 2,
+                downscaleThreshold: 640,
+                binarizer: 'LocalAverage',
+                maxNumberOfSymbols: 10,
+                textMode: 'Plain',
+              };
+        const raw = await this.mainReader(imgData, options);
+        batchResults.push({
+          tag: p.tag,
+          results: raw
+            .filter((r) => r && r.isValid && r.text && r.position)
+            .map((r) => ({
+              rawValue: r.text,
+              isInverted: Boolean(r.isInverted),
+              cornerPoints: [
+                { x: r.position.topLeft.x, y: r.position.topLeft.y },
+                { x: r.position.topRight.x, y: r.position.topRight.y },
+                { x: r.position.bottomRight.x, y: r.position.bottomRight.y },
+                { x: r.position.bottomLeft.x, y: r.position.bottomLeft.y },
+              ],
+            })),
+        });
+      }
+      return batchResults;
+    } finally {
+      this.mainBusy = false;
+    }
+  }
+
+  dispose() {
+    this.roiChannel.dispose();
+    this.discoveryChannel.dispose();
   }
 }
