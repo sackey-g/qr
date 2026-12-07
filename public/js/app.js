@@ -524,6 +524,7 @@ async function runDiscoveryPass(video, videoW, videoH, vis, hasActiveTracks) {
 function syncUi() {
   const isIdle = !state.active;
 
+  els.btnStop.hidden = isIdle;
   els.stage.classList.toggle('is-idle', isIdle);
   els.idleOverlay.classList.toggle('is-hidden', !isIdle);
   els.stage.classList.toggle('is-camera-on', state.active && state.cameraVisible);
