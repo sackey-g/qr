@@ -25,6 +25,7 @@ const MAX_ROI_TRACKS = 6;
 
 const els = {
   statusLabel: document.getElementById('status-label'),
+  btnStop: document.getElementById('btn-stop'),
   btnHistory: document.getElementById('btn-history'),
   historyCount: document.getElementById('history-count'),
 
@@ -223,6 +224,22 @@ async function startCameraMode() {
   } finally {
     els.btnStart.disabled = false;
   }
+}
+
+function stopCameraMode() {
+  clearTimeout(peekTimer);
+  stopCameraStream();
+  state.active = false;
+  state.cameraVisible = false;
+  state.peeking = false;
+  state.frozen = false;
+  state.zoomIndex = 0;
+
+  els.video.style.transform = '';
+  tracker.clear();
+  tracker.setFrozen(false);
+  tracker.setCameraVisible(false);
+  syncUi();
 }
 
 function stopCameraStream() {
@@ -725,6 +742,7 @@ function showToast(msg) {
 
 function bindEvents() {
   els.btnStart.addEventListener('click', () => startCameraMode());
+  els.btnStop.addEventListener('click', () => stopCameraMode());
   els.btnHistory.addEventListener('click', () => openHistorySheet());
 
   els.btnCameraToggle.addEventListener('click', () => {
