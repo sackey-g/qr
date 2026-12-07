@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="ja" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>QR</title>
+  <meta name="theme-color" content="#0e0f11" id="meta-theme-color">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <main class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="status-label" id="status-label"></span>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="chip-btn" id="btn-demo" aria-pressed="false">
+          デモ
+        </button>
+        <button type="button" class="chip-btn" id="btn-history" aria-label="履歴">
+          <span>履歴</span>
+          <span class="chip-count" id="history-count">0</span>
+        </button>
+        <button type="button" class="chip-btn chip-btn-icon" id="btn-theme" aria-label="テーマ切替">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <section class="stage-wrap" aria-label="スキャン枠">
+      <div class="stage is-idle" id="stage">
+        <video class="camera-video" id="camera-video" autoplay playsinline muted></video>
+        <div class="camera-scrim" aria-hidden="true"></div>
+
+        <div class="stage-corners" aria-hidden="true">
+          <span></span><span></span><span></span><span></span>
+        </div>
+
+        <div class="qr-layer" id="qr-layer"></div>
+
+        <div class="stage-overlay" id="idle-overlay">
+          <div class="idle-mark" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+              <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+              <path d="M14 14h3v3h-3zM20 14v3M14 20h3M20 20h.01"></path>
+            </svg>
+          </div>
+          <div class="idle-actions">
+            <button type="button" class="btn-primary" id="btn-start">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="6 4 20 12 6 20 6 4"></polygon>
+              </svg>
+              <span>開始</span>
+            </button>
+            <button type="button" class="btn-secondary" id="btn-start-demo">
+              デモ
+            </button>
+          </div>
+          <div class="error-box" id="error-box" role="alert" hidden></div>
+        </div>
+      </div>
+    </section>
+
+    <nav class="dock" aria-label="操作">
+      <button type="button" class="dock-btn" id="btn-camera-toggle" aria-pressed="false" disabled>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"></path>
+          <circle cx="12" cy="12" r="3"></circle>
+        </svg>
+        <span id="label-camera-toggle">カメラ</span>
+      </button>
+
+      <button type="button" class="dock-btn" id="btn-freeze" aria-pressed="false" disabled>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+          <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+        </svg>
+        <span id="label-freeze">固定</span>
+      </button>
+
+      <button type="button" class="dock-btn dock-btn-zoom" id="btn-zoom" aria-label="ズーム" disabled>
+        1.0x
+      </button>
+    </nav>
+  </main>
+
+  <div class="sheet-backdrop" id="sheet-backdrop" aria-hidden="true"></div>
+
+  <aside class="sheet" id="action-sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" aria-hidden="true">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-header">
+      <div class="sheet-title-wrap">
+        <span class="sheet-badge" id="sheet-badge">URL</span>
+        <h2 class="sheet-title" id="sheet-title"></h2>
+      </div>
+      <button type="button" class="sheet-close" id="btn-close-action" aria-label="閉じる">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <path d="M18 6 6 18M6 6l12 12"></path>
+        </svg>
+      </button>
+    </div>
+
+    <div class="sheet-body">
+      <div class="sheet-qr-preview">
+        <canvas id="sheet-qr-canvas"></canvas>
+      </div>
+      <div class="sheet-payload" id="sheet-payload"></div>
+    </div>
+
+    <div class="sheet-actions" id="sheet-actions">
+      <a class="btn-primary" id="btn-open-link" href="#" target="_blank" rel="noopener noreferrer">開く</a>
+      <button type="button" class="btn-secondary" id="btn-copy-payload">コピー</button>
+    </div>
+
+    <label class="sheet-pref">
+      <span>タップで即開く</span>
+      <span class="switch">
+        <input type="checkbox" id="toggle-instant-open">
+        <span class="switch-track"></span>
+      </span>
+    </label>
+  </aside>
+
+  <aside class="sheet" id="history-sheet" role="dialog" aria-modal="true" aria-labelledby="history-sheet-title" aria-hidden="true">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-header">
+      <div class="sheet-title-wrap">
+        <h2 class="sheet-title" id="history-sheet-title">履歴</h2>
+      </div>
+      <button type="button" class="sheet-close" id="btn-close-history" aria-label="閉じる">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <path d="M18 6 6 18M6 6l12 12"></path>
+        </svg>
+      </button>
+    </div>
+    <div class="history-list" id="history-list">
+      <div class="history-empty">なし</div>
+    </div>
+  </aside>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

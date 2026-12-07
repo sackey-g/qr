@@ -1,0 +1,11 @@
+{
+  "name": "stealth-qr",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Stealth QR code scanner with 3D perspective spatial tracking",
+  "scripts": {
+    "dev": "npx wrangler dev",
+    "deploy": "npx wrangler deploy",
+    "serve": "python3 -m http.server 8788 --directory public"
+  }
+}
