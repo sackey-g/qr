@@ -321,7 +321,12 @@ export class SpatialQrTracker {
       }
 
       const m = quadMetrics(renderCorners);
-      const capX = Math.max(76, Math.min(stageW - 76, m.cx));
+      if (!track.halfCapW) {
+        const w = track.captionEl.offsetWidth;
+        if (w > 0) track.halfCapW = Math.max(48, w * 0.5 + 10);
+      }
+      const halfCapW = track.halfCapW || 96;
+      const capX = Math.max(halfCapW, Math.min(stageW - halfCapW, m.cx));
       const capY = Math.max(24, Math.min(stageH - 36, m.maxY + 12));
       track.captionEl.style.transform = `translate3d(${capX.toFixed(1)}px, ${capY.toFixed(1)}px, 0) translate(-50%, 0)`;
       track.captionEl.style.opacity = (opacity * 0.96).toFixed(3);

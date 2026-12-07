@@ -100,6 +100,13 @@ function tryParseUrl(candidate) {
   }
 }
 
+function formatUrlDisplay(url) {
+  const host = url.hostname.replace(/^www\./i, '');
+  const path = url.pathname && url.pathname !== '/' ? url.pathname.replace(/\/+$/, '') : '';
+  const query = url.search || '';
+  return `${host}${path}${query}`;
+}
+
 /**
  * Parse raw QR payload into display label and safe action href.
  * - Full URLs (`https://...`, `http://...`) and bare domains (`example.com/path`) open directly.
@@ -116,14 +123,13 @@ export function parseQrPayload(raw) {
   if (/^https?:\/\//i.test(value)) {
     const url = tryParseUrl(value);
     if (url) {
-      const host = url.hostname.replace(/^www\./i, '');
-      const pathPreview = url.pathname && url.pathname !== '/' ? url.pathname : '';
+      const display = formatUrlDisplay(url);
       return {
         type: 'url',
         raw: value,
         href: url.href,
-        label: host,
-        subtitle: host + (pathPreview.length > 28 ? pathPreview.slice(0, 28) + '…' : pathPreview),
+        label: display,
+        subtitle: display,
         canOpen: true,
         isDirectLink: true,
       };
@@ -134,14 +140,13 @@ export function parseQrPayload(raw) {
   if (!/\s/.test(value) && BARE_URL_RE.test(value)) {
     const url = tryParseUrl(`https://${value}`);
     if (url) {
-      const host = url.hostname.replace(/^www\./i, '');
-      const pathPreview = url.pathname && url.pathname !== '/' ? url.pathname : '';
+      const display = formatUrlDisplay(url);
       return {
         type: 'url',
         raw: value,
         href: url.href,
-        label: host,
-        subtitle: host + (pathPreview.length > 28 ? pathPreview.slice(0, 28) + '…' : pathPreview),
+        label: display,
+        subtitle: display,
         canOpen: true,
         isDirectLink: true,
       };
