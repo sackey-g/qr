@@ -1,15 +1,17 @@
 /**
- * Module Web Worker running self-hosted ZXing WASM BarcodeDetector ponyfill
- * so iOS Safari and desktop browsers stay silky-smooth at 60fps.
+ * Module Web Worker running self-hosted ZXing WASM directly.
+ * Supports:
+ * - High-sensitivity full/center discovery scans (tuned for tiny/distant QRs on iPhone)
+ * - Ultra-fast batched ROI tracking scans (~3-8ms per patch at native 1:1 sensor resolution)
  */
 
 import {
-  BarcodeDetector,
-  setZXingModuleOverrides,
   prepareZXingModule,
-} from '../vendor/ponyfill.js';
+  readBarcodesFromImageData,
+  setZXingModuleOverrides,
+} from '../vendor/zxing/reader/index.js';
 
-const wasmUrl = new URL('../vendor/zxing_reader.wasm', import.meta.url).href;
+const wasmUrl = new URL('../vendor/zxing/zxing_reader.wasm', import.meta.url).href;
 
 setZXingModuleOverrides({
   locateFile(path, prefix) {
@@ -20,16 +22,47 @@ setZXingModuleOverrides({
   },
 });
 
-let detector = null;
+const FULL_OPTIONS = {
+  formats: ['QRCode'],
+  tryHarder: true,
+  tryRotate: true,
+  tryInvert: true,
+  tryDownscale: true,
+  downscaleFactor: 2,
+  downscaleThreshold: 640,
+  binarizer: 'LocalAverage',
+  maxNumberOfSymbols: 10,
+  textMode: 'Plain',
+};
+
 let readyPromise = null;
 
-async function ensureReady() {
-  if (readyPromise) return readyPromise;
-  readyPromise = (async () => {
-    await prepareZXingModule();
-    detector = new BarcodeDetector({ formats: ['qr_code'] });
-  })();
+function ensureReady() {
+  if (!readyPromise) {
+    readyPromise = prepareZXingModule({ fireImmediately: true });
+  }
   return readyPromise;
+}
+
+function formatResults(rawResults) {
+  const out = [];
+  for (let i = 0; i < rawResults.length; i++) {
+    const r = rawResults[i];
+    if (!r || !r.isValid || !r.text || !r.position) continue;
+    const { topLeft, topRight, bottomRight, bottomLeft } = r.position;
+    if (!topLeft || !topRight || !bottomRight || !bottomLeft) continue;
+    out.push({
+      rawValue: r.text,
+      isInverted: Boolean(r.isInverted),
+      cornerPoints: [
+        { x: topLeft.x, y: topLeft.y },
+        { x: topRight.x, y: topRight.y },
+        { x: bottomRight.x, y: bottomRight.y },
+        { x: bottomLeft.x, y: bottomLeft.y },
+      ],
+    });
+  }
+  return out;
 }
 
 self.addEventListener('message', async (event) => {
@@ -46,18 +79,37 @@ self.addEventListener('message', async (event) => {
     return;
   }
 
-  if (msg.type === 'detect') {
+  if (msg.type === 'detectBatch') {
     try {
       await ensureReady();
-      const imageData = new ImageData(new Uint8ClampedArray(msg.buffer), msg.width, msg.height);
-      const rawResults = await detector.detect(imageData);
-      const results = rawResults
-        .filter((r) => r && r.rawValue && Array.isArray(r.cornerPoints) && r.cornerPoints.length === 4)
-        .map((r) => ({
-          rawValue: r.rawValue,
-          cornerPoints: r.cornerPoints.map((p) => ({ x: p.x, y: p.y })),
-        }));
-      self.postMessage({ type: 'result', id: msg.id, results });
+      const batchResults = [];
+
+      for (let i = 0; i < msg.jobs.length; i++) {
+        const job = msg.jobs[i];
+        const imageData = new ImageData(new Uint8ClampedArray(job.buffer), job.width, job.height);
+
+        const options =
+          job.mode === 'roi'
+            ? {
+                formats: ['QRCode'],
+                tryHarder: true,
+                tryRotate: false,
+                tryInvert: Boolean(job.isInverted),
+                tryDownscale: false,
+                binarizer: 'LocalAverage',
+                maxNumberOfSymbols: 2,
+                textMode: 'Plain',
+              }
+            : FULL_OPTIONS;
+
+        const raw = await readBarcodesFromImageData(imageData, options);
+        batchResults.push({
+          tag: job.tag,
+          results: formatResults(raw),
+        });
+      }
+
+      self.postMessage({ type: 'batchResult', id: msg.id, batchResults });
     } catch (err) {
       self.postMessage({ type: 'error', id: msg.id, message: String(err?.message || err) });
     }

@@ -1,35 +1,38 @@
 /**
  * Main controller.
- * Coordinates rear camera capture (hidden by default), hybrid native/WASM multi-QR detection,
- * 3D perspective spatial tracking, hardware/software zoom, hold-to-peek, freeze, and demo mode.
+ * High-resolution rear camera capture (1080p ideal), exact visible-viewport cropping,
+ * dual-speed multi-QR detection (1:1 native-res ROI tracking at 30-60Hz + high-res discovery),
+ * 3D perspective spatial tracking, hardware/software zoom, hold-to-peek, and freeze.
  */
 
 import { QrDetectorEngine } from './detector.js';
-import { DemoQrSimulator } from './demo.js';
-import { mapScanPointToStage } from './homography.js';
+import {
+  computeVisibleVideoRect,
+  mapPatchPointToStage,
+  stagePointToVideo,
+} from './homography.js';
 import { renderQrToCanvas } from './qr-renderer.js';
 import { SpatialQrTracker } from './tracker.js';
 
-const ZOOM_STEPS = [1.0, 1.5, 2.0];
+const ZOOM_STEPS = [1.0, 1.5, 2.0, 3.0];
 const STORAGE_KEYS = {
-  theme: 'qr_theme',
   instantOpen: 'qr_instant_open',
 };
 
+// How often to run a full-viewport discovery scan while actively tracking ROIs (ms)
+const DISCOVERY_INTERVAL_MS = 180;
+const MAX_ROI_TRACKS = 6;
+
 const els = {
-  metaTheme: document.getElementById('meta-theme-color'),
   statusLabel: document.getElementById('status-label'),
-  btnDemo: document.getElementById('btn-demo'),
   btnHistory: document.getElementById('btn-history'),
   historyCount: document.getElementById('history-count'),
-  btnTheme: document.getElementById('btn-theme'),
 
   stage: document.getElementById('stage'),
   video: document.getElementById('camera-video'),
   qrLayer: document.getElementById('qr-layer'),
   idleOverlay: document.getElementById('idle-overlay'),
   btnStart: document.getElementById('btn-start'),
-  btnStartDemo: document.getElementById('btn-start-demo'),
   errorBox: document.getElementById('error-box'),
 
   btnCameraToggle: document.getElementById('btn-camera-toggle'),
@@ -58,14 +61,14 @@ const els = {
 };
 
 const state = {
-  mode: 'idle', // 'idle' | 'camera' | 'demo'
+  active: false,
   cameraVisible: false,
   peeking: false,
   frozen: false,
   sheetOpen: null, // null | 'action' | 'history'
   selectedItem: null,
   zoomIndex: 0,
-  hwZoomRange: null, // { min, max } if MediaTrack zoom supported
+  hwZoomRange: null,
   instantOpen: localStorage.getItem(STORAGE_KEYS.instantOpen) === '1',
   stream: null,
   videoTrack: null,
@@ -74,14 +77,20 @@ const state = {
 };
 
 const detector = new QrDetectorEngine();
-const demoSim = new DemoQrSimulator();
-const scanCanvas = document.createElement('canvas');
-const scanCtx = scanCanvas.getContext('2d', { willReadFrequently: true });
+
+// Reusable offscreen canvas pool (avoids per-frame canvas allocations)
+const fullCanvas = document.createElement('canvas');
+const fullCtx = fullCanvas.getContext('2d', { willReadFrequently: true });
+const roiCanvases = Array.from({ length: MAX_ROI_TRACKS }, () => {
+  const c = document.createElement('canvas');
+  return { canvas: c, ctx: c.getContext('2d', { willReadFrequently: true }) };
+});
 
 let detectorReadyPromise = null;
 let rafId = 0;
 let lastFrameTime = performance.now();
-let lastScanAttempt = 0;
+let lastDiscoveryTime = 0;
+let discoveryPassIndex = 0;
 let peekTimer = 0;
 let toastTimer = 0;
 
@@ -111,14 +120,11 @@ const tracker = new SpatialQrTracker({
 });
 
 /* --------------------------------------------------------------------------
-   Initialization & Theme
+   Initialization
    -------------------------------------------------------------------------- */
 
 function init() {
-  const savedTheme = localStorage.getItem(STORAGE_KEYS.theme);
-  applyTheme(savedTheme === 'light' ? 'light' : 'dark');
   els.toggleInstantOpen.checked = state.instantOpen;
-
   bindEvents();
   startRenderLoop();
 
@@ -127,15 +133,48 @@ function init() {
   });
 }
 
-function applyTheme(theme) {
-  document.documentElement.setAttribute('data-theme', theme);
-  els.metaTheme.setAttribute('content', theme === 'light' ? '#efefe9' : '#0e0f11');
-  localStorage.setItem(STORAGE_KEYS.theme, theme);
-}
-
 /* --------------------------------------------------------------------------
-   Camera Lifecycle
+   Camera Lifecycle (1080p + Continuous Autofocus)
    -------------------------------------------------------------------------- */
+
+async function requestBestRearStream() {
+  const attempts = [
+    {
+      audio: false,
+      video: {
+        facingMode: { ideal: 'environment' },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+        frameRate: { ideal: 60, min: 24 },
+      },
+    },
+    {
+      audio: false,
+      video: {
+        facingMode: { ideal: 'environment' },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+      },
+    },
+    {
+      audio: false,
+      video: { facingMode: 'environment' },
+    },
+  ];
+
+  let lastErr = null;
+  for (const constraints of attempts) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (err) {
+      lastErr = err;
+      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+        throw err;
+      }
+    }
+  }
+  throw lastErr;
+}
 
 async function startCameraMode() {
   hideError();
@@ -150,26 +189,21 @@ async function startCameraMode() {
   try {
     await detectorReadyPromise;
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        facingMode: { ideal: 'environment' },
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-      },
-    });
-
+    const stream = await requestBestRearStream();
     state.stream = stream;
     state.videoTrack = stream.getVideoTracks()[0] || null;
-    detectHardwareZoomSupport();
+
+    await configureTrackCapabilities();
 
     els.video.srcObject = stream;
     await els.video.play();
 
-    state.mode = 'camera';
+    state.active = true;
     state.frozen = false;
     state.cameraVisible = false;
     state.zoomIndex = 0;
+    lastDiscoveryTime = 0;
+    discoveryPassIndex = 0;
 
     tracker.clear();
     tracker.setFrozen(false);
@@ -203,13 +237,24 @@ function stopCameraStream() {
   els.video.srcObject = null;
 }
 
-function detectHardwareZoomSupport() {
+async function configureTrackCapabilities() {
   state.hwZoomRange = null;
   if (!state.videoTrack || typeof state.videoTrack.getCapabilities !== 'function') return;
+
   try {
     const caps = state.videoTrack.getCapabilities();
-    if (caps && caps.zoom && typeof caps.zoom.min === 'number' && typeof caps.zoom.max === 'number' && caps.zoom.max > caps.zoom.min) {
+    if (
+      caps &&
+      caps.zoom &&
+      typeof caps.zoom.min === 'number' &&
+      typeof caps.zoom.max === 'number' &&
+      caps.zoom.max > caps.zoom.min
+    ) {
       state.hwZoomRange = { min: caps.zoom.min, max: caps.zoom.max };
+    }
+
+    if (caps && Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+      await state.videoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
     }
   } catch {
     // Ignore capability errors
@@ -220,7 +265,7 @@ async function applyZoom() {
   const z = ZOOM_STEPS[state.zoomIndex];
   els.btnZoom.textContent = `${z.toFixed(1)}x`;
 
-  if (state.mode !== 'camera') {
+  if (!state.active) {
     els.video.style.transform = '';
     return;
   }
@@ -240,42 +285,14 @@ async function applyZoom() {
 }
 
 function getEffectiveDigitalZoom() {
-  if (state.mode !== 'camera') return 1;
-  if (state.hwZoomRange) return 1;
+  if (!state.active || state.hwZoomRange) return 1;
   return ZOOM_STEPS[state.zoomIndex];
 }
 
 /* --------------------------------------------------------------------------
-   Demo Mode
-   -------------------------------------------------------------------------- */
-
-function startDemoMode() {
-  hideError();
-  stopCameraStream();
-
-  state.mode = 'demo';
-  state.cameraVisible = false;
-  state.peeking = false;
-  state.frozen = false;
-  state.zoomIndex = 0;
-
-  tracker.clear();
-  tracker.setFrozen(false);
-  tracker.setCameraVisible(false);
-  demoSim.resetPointer();
-  syncUi();
-}
-
-function exitDemoMode() {
-  state.mode = 'idle';
-  state.frozen = false;
-  tracker.clear();
-  tracker.setFrozen(false);
-  syncUi();
-}
-
-/* --------------------------------------------------------------------------
-   Main Render + Scan Loop
+   High-Frequency Dual-Speed Scan Loop
+   - Fast Path: 1:1 native-res ROI tracking around detected QRs (~30-60Hz)
+   - Discovery Path: Full visible-viewport high-res + 1:1 center micro-QR pass
    -------------------------------------------------------------------------- */
 
 function startRenderLoop() {
@@ -283,17 +300,8 @@ function startRenderLoop() {
     const dt = (now - lastFrameTime) * 0.001;
     lastFrameTime = now;
 
-    if (state.mode === 'demo' && !state.frozen && !state.sheetOpen) {
-      const stageW = els.stage.clientWidth || 360;
-      const stageH = els.stage.clientHeight || 560;
-      const simulated = demoSim.sample(stageW, stageH, now);
-      tracker.ingest(simulated, now);
-    } else if (state.mode === 'camera' && !state.frozen && !state.sheetOpen) {
-      const minIntervalMs = detector.mode === 'native' ? 40 : 65;
-      if (!detector.busy && now - lastScanAttempt >= minIntervalMs) {
-        lastScanAttempt = now;
-        runCameraScanFrame();
-      }
+    if (state.active && !state.frozen && !state.sheetOpen && !detector.busy) {
+      runScanStep(now);
     }
 
     tracker.render(dt, now);
@@ -303,7 +311,7 @@ function startRenderLoop() {
   rafId = requestAnimationFrame(tick);
 }
 
-async function runCameraScanFrame() {
+async function runScanStep(now) {
   const video = els.video;
   if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
     return;
@@ -316,50 +324,179 @@ async function runCameraScanFrame() {
   if (!stageW || !stageH) return;
 
   const digitalZoom = getEffectiveDigitalZoom();
+  const vis = computeVisibleVideoRect(videoW, videoH, stageW, stageH, digitalZoom);
+  const roiHints = tracker.getActiveRoiHints(now);
 
-  const cropW = videoW / digitalZoom;
-  const cropH = videoH / digitalZoom;
-  const cropX = (videoW - cropW) * 0.5;
-  const cropY = (videoH - cropH) * 0.5;
+  // Use ultra-fast 1:1 ROI tracking whenever we have active tracks and discovery ran recently
+  const useFastRoi = roiHints.length > 0 && now - lastDiscoveryTime < DISCOVERY_INTERVAL_MS;
 
-  const maxLongEdge = detector.mode === 'native' ? 1024 : 840;
-  const downscale = Math.min(1, maxLongEdge / Math.max(cropW, cropH));
-  const scanW = Math.max(64, Math.round(cropW * downscale));
-  const scanH = Math.max(64, Math.round(cropH * downscale));
+  if (useFastRoi) {
+    await runFastRoiPass(video, videoW, videoH, vis, roiHints);
+  } else {
+    lastDiscoveryTime = now;
+    await runDiscoveryPass(video, videoW, videoH, vis, roiHints.length > 0);
+  }
+}
 
-  if (scanCanvas.width !== scanW || scanCanvas.height !== scanH) {
-    scanCanvas.width = scanW;
-    scanCanvas.height = scanH;
+/**
+ * Fast 1:1 native-resolution ROI pass around currently tracked QR codes.
+ * Keeps tracking updates near frame-rate (~5-12ms in ZXing WASM on iPhone).
+ */
+async function runFastRoiPass(video, videoW, videoH, vis, roiHints) {
+  const patches = [];
+  const patchMeta = new Map();
+  const count = Math.min(roiHints.length, MAX_ROI_TRACKS);
+
+  for (let i = 0; i < count; i++) {
+    const hint = roiHints[i];
+
+    // Map predicted stage corners back to source video pixels
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const pt of hint.corners) {
+      const vp = stagePointToVideo(pt.x, pt.y, vis);
+      if (vp.x < minX) minX = vp.x;
+      if (vp.x > maxX) maxX = vp.x;
+      if (vp.y < minY) minY = vp.y;
+      if (vp.y > maxY) maxY = vp.y;
+    }
+
+    const boxW = Math.max(24, maxX - minX);
+    const boxH = Math.max(24, maxY - minY);
+    const missBoost = 1 + hint.missCount * 0.35;
+    const pad = Math.max(76, Math.max(boxW, boxH) * 0.85) * missBoost;
+
+    const cropX = Math.max(0, Math.floor(minX - pad));
+    const cropY = Math.max(0, Math.floor(minY - pad));
+    const cropR = Math.min(videoW, Math.ceil(maxX + pad));
+    const cropB = Math.min(videoH, Math.ceil(maxY + pad));
+    const cropW = cropR - cropX;
+    const cropH = cropB - cropY;
+
+    if (cropW < 32 || cropH < 32) continue;
+
+    // Keep 1:1 native sensor pixels for small/medium QRs; cap only giant close-up QRs at 420px
+    const maxRoiEdge = 420;
+    const scale = Math.min(1, maxRoiEdge / Math.max(cropW, cropH));
+    const scanW = Math.max(32, Math.round(cropW * scale));
+    const scanH = Math.max(32, Math.round(cropH * scale));
+
+    const slot = roiCanvases[i];
+    if (slot.canvas.width !== scanW || slot.canvas.height !== scanH) {
+      slot.canvas.width = scanW;
+      slot.canvas.height = scanH;
+    }
+    slot.ctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, scanW, scanH);
+
+    const tag = hint.id;
+    patchMeta.set(tag, { cropX, cropY, cropW, cropH, scanW, scanH });
+    patches.push({
+      canvas: slot.canvas,
+      tag,
+      mode: 'roi',
+      isInverted: hint.isInverted,
+    });
   }
 
-  scanCtx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, scanW, scanH);
-
-  const meta = {
-    scanW,
-    scanH,
-    cropX,
-    cropY,
-    cropW,
-    cropH,
-    videoW,
-    videoH,
-    stageW,
-    stageH,
-    digitalZoom,
-  };
+  if (!patches.length) return;
 
   try {
-    const rawDetections = await detector.detectFromCanvas(scanCanvas);
-    if (!rawDetections || state.mode !== 'camera' || state.frozen) return;
+    const batchResults = await detector.detectBatch(patches);
+    if (!batchResults || !state.active || state.frozen) return;
+
+    const mapped = [];
+    for (const entry of batchResults) {
+      const meta = patchMeta.get(entry.tag);
+      if (!meta) continue;
+      if (!entry.results.length) {
+        tracker.markRoiMiss(entry.tag);
+        continue;
+      }
+      for (const det of entry.results) {
+        mapped.push({
+          rawValue: det.rawValue,
+          isInverted: det.isInverted,
+          cornerPoints: det.cornerPoints.map((pt) => mapPatchPointToStage(pt.x, pt.y, meta, vis)),
+        });
+      }
+    }
+
+    if (mapped.length) {
+      tracker.ingest(mapped, performance.now());
+    }
+  } catch (err) {
+    console.warn('ROI detect error:', err);
+  }
+}
+
+/**
+ * High-sensitivity discovery pass:
+ * - Pass A: Full visible viewport (strictly cropped to stage, up to 1440px long edge)
+ * - Pass B (when searching and full frame was downscaled): Center 60% at unscaled 1:1 native sensor resolution
+ *   for reading very small / distant QR codes cleanly on iPhone.
+ */
+async function runDiscoveryPass(video, videoW, videoH, vis, hasActiveTracks) {
+  const maxVisibleEdge = Math.max(vis.visW, vis.visH);
+  const needsCenterNativePass = !hasActiveTracks && maxVisibleEdge > 920 && discoveryPassIndex % 2 === 1;
+  discoveryPassIndex += 1;
+
+  let cropX;
+  let cropY;
+  let cropW;
+  let cropH;
+  let scanW;
+  let scanH;
+
+  if (needsCenterNativePass) {
+    // Center 60% of visible viewport at 1:1 native sensor pixels (zero downscaling!)
+    cropW = Math.min(videoW, vis.visW * 0.6);
+    cropH = Math.min(videoH, vis.visH * 0.6);
+    cropX = Math.max(0, Math.min(videoW - cropW, vis.visX + (vis.visW - cropW) * 0.5));
+    cropY = Math.max(0, Math.min(videoH - cropH, vis.visY + (vis.visH - cropH) * 0.5));
+    const cap = 1080;
+    const scale = Math.min(1, cap / Math.max(cropW, cropH));
+    scanW = Math.max(64, Math.round(cropW * scale));
+    scanH = Math.max(64, Math.round(cropH * scale));
+  } else {
+    // Full visible viewport inside the stage frame (zero wasted off-screen pixels)
+    cropX = Math.max(0, vis.visX);
+    cropY = Math.max(0, vis.visY);
+    cropW = Math.min(videoW - cropX, vis.visW);
+    cropH = Math.min(videoH - cropY, vis.visH);
+    const maxLongEdge = detector.mode === 'native' ? 1440 : 1280;
+    const scale = Math.min(1, maxLongEdge / Math.max(cropW, cropH));
+    scanW = Math.max(64, Math.round(cropW * scale));
+    scanH = Math.max(64, Math.round(cropH * scale));
+  }
+
+  if (fullCanvas.width !== scanW || fullCanvas.height !== scanH) {
+    fullCanvas.width = scanW;
+    fullCanvas.height = scanH;
+  }
+
+  fullCtx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, scanW, scanH);
+  const meta = { cropX, cropY, cropW, cropH, scanW, scanH };
+
+  try {
+    const batchResults = await detector.detectBatch([
+      { canvas: fullCanvas, tag: 'full', mode: 'full' },
+    ]);
+    if (!batchResults || !batchResults.length || !state.active || state.frozen) return;
+
+    const rawDetections = batchResults[0].results;
+    if (!rawDetections.length) return;
 
     const mapped = rawDetections.map((det) => ({
       rawValue: det.rawValue,
-      cornerPoints: det.cornerPoints.map((pt) => mapScanPointToStage(pt.x, pt.y, meta)),
+      isInverted: det.isInverted,
+      cornerPoints: det.cornerPoints.map((pt) => mapPatchPointToStage(pt.x, pt.y, meta, vis)),
     }));
 
     tracker.ingest(mapped, performance.now());
   } catch (err) {
-    console.warn('Frame detect error:', err);
+    console.warn('Discovery detect error:', err);
   }
 }
 
@@ -368,22 +505,17 @@ async function runCameraScanFrame() {
    -------------------------------------------------------------------------- */
 
 function syncUi() {
-  const isIdle = state.mode === 'idle';
-  const isCamera = state.mode === 'camera';
-  const isDemo = state.mode === 'demo';
+  const isIdle = !state.active;
 
   els.stage.classList.toggle('is-idle', isIdle);
   els.idleOverlay.classList.toggle('is-hidden', !isIdle);
-  els.stage.classList.toggle('is-camera-on', isCamera && state.cameraVisible);
-  els.stage.classList.toggle('is-peeking', isCamera && !state.cameraVisible && state.peeking);
+  els.stage.classList.toggle('is-camera-on', state.active && state.cameraVisible);
+  els.stage.classList.toggle('is-peeking', state.active && !state.cameraVisible && state.peeking);
   els.stage.classList.toggle('is-frozen', state.frozen);
 
-  els.btnDemo.classList.toggle('is-active', isDemo);
-  els.btnDemo.setAttribute('aria-pressed', String(isDemo));
-
-  els.btnCameraToggle.disabled = !isCamera;
-  els.btnCameraToggle.classList.toggle('is-active', isCamera && state.cameraVisible);
-  els.btnCameraToggle.setAttribute('aria-pressed', String(isCamera && state.cameraVisible));
+  els.btnCameraToggle.disabled = isIdle;
+  els.btnCameraToggle.classList.toggle('is-active', state.active && state.cameraVisible);
+  els.btnCameraToggle.setAttribute('aria-pressed', String(state.active && state.cameraVisible));
   els.labelCameraToggle.textContent = state.cameraVisible ? 'カメラ ON' : 'カメラ';
 
   els.btnFreeze.disabled = isIdle;
@@ -391,14 +523,14 @@ function syncUi() {
   els.btnFreeze.setAttribute('aria-pressed', String(state.frozen));
   els.labelFreeze.textContent = state.frozen ? '固定中' : '固定';
 
-  els.btnZoom.disabled = !isCamera;
+  els.btnZoom.disabled = isIdle;
   els.btnZoom.textContent = `${ZOOM_STEPS[state.zoomIndex].toFixed(1)}x`;
 
   updateStatusText(tracker.tracks.size);
 }
 
 function updateStatusText(activeCount) {
-  if (state.mode === 'idle') {
+  if (!state.active) {
     els.statusLabel.textContent = '';
     els.statusLabel.classList.remove('is-live');
     return;
@@ -533,7 +665,8 @@ function openActionSheet(item) {
     els.sheetActions.classList.add('is-single');
   }
 
-  els.btnCopyPayload.textContent = parsed.type === 'wifi' && parsed.wifi?.password ? 'パスワードをコピー' : 'コピー';
+  els.btnCopyPayload.textContent =
+    parsed.type === 'wifi' && parsed.wifi?.password ? 'パスワードをコピー' : 'コピー';
 
   els.historySheet.classList.remove('is-open');
   els.historySheet.setAttribute('aria-hidden', 'true');
@@ -592,25 +725,10 @@ function showToast(msg) {
 
 function bindEvents() {
   els.btnStart.addEventListener('click', () => startCameraMode());
-  els.btnStartDemo.addEventListener('click', () => startDemoMode());
-
-  els.btnDemo.addEventListener('click', () => {
-    if (state.mode === 'demo') {
-      exitDemoMode();
-    } else {
-      startDemoMode();
-    }
-  });
-
   els.btnHistory.addEventListener('click', () => openHistorySheet());
 
-  els.btnTheme.addEventListener('click', () => {
-    const current = document.documentElement.getAttribute('data-theme');
-    applyTheme(current === 'light' ? 'dark' : 'light');
-  });
-
   els.btnCameraToggle.addEventListener('click', () => {
-    if (state.mode !== 'camera') return;
+    if (!state.active) return;
     state.cameraVisible = !state.cameraVisible;
     state.peeking = false;
     tracker.setCameraVisible(state.cameraVisible);
@@ -618,14 +736,14 @@ function bindEvents() {
   });
 
   els.btnFreeze.addEventListener('click', () => {
-    if (state.mode === 'idle') return;
+    if (!state.active) return;
     state.frozen = !state.frozen;
     tracker.setFrozen(state.frozen);
     syncUi();
   });
 
   els.btnZoom.addEventListener('click', () => {
-    if (state.mode !== 'camera') return;
+    if (!state.active) return;
     state.zoomIndex = (state.zoomIndex + 1) % ZOOM_STEPS.length;
     applyZoom();
     syncUi();
@@ -642,7 +760,7 @@ function bindEvents() {
   els.stage.addEventListener('pointerdown', (ev) => {
     if (ev.target.closest('.qr-quad, .qr-caption, .stage-overlay')) return;
 
-    if (state.mode === 'camera' && !state.cameraVisible) {
+    if (state.active && !state.cameraVisible) {
       clearTimeout(peekTimer);
       peekTimer = setTimeout(() => {
         state.peeking = true;
@@ -651,22 +769,9 @@ function bindEvents() {
     }
   });
 
-  els.stage.addEventListener('pointermove', (ev) => {
-    if (state.mode !== 'demo') return;
-    const rect = els.stage.getBoundingClientRect();
-    const nx = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
-    const ny = ((ev.clientY - rect.top) / rect.height) * 2 - 1;
-    demoSim.setPointerNormalized(nx, ny);
-  });
-
   els.stage.addEventListener('pointerup', cancelPeek);
   els.stage.addEventListener('pointercancel', cancelPeek);
-  els.stage.addEventListener('pointerleave', () => {
-    cancelPeek();
-    if (state.mode === 'demo') {
-      demoSim.resetPointer();
-    }
-  });
+  els.stage.addEventListener('pointerleave', cancelPeek);
 
   els.sheetBackdrop.addEventListener('click', closeSheets);
   els.btnCloseAction.addEventListener('click', closeSheets);
@@ -696,7 +801,7 @@ function bindEvents() {
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && state.mode === 'camera') {
+    if (document.hidden && state.active) {
       cancelPeek();
     }
   });

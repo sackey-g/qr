@@ -1,5 +1,5 @@
 /**
- * Exact 2D projective homography and quad geometry utilities
+ * Exact 2D projective homography, quad geometry, and visible-viewport / ROI coordinate mapping
  * for mapping an SxS DOM plane onto 4 detected QR corner points via CSS matrix3d().
  */
 
@@ -125,7 +125,7 @@ export function quadMetrics(pts) {
  * @param {number} maxBoost
  * @returns {Array<{x: number, y: number}>}
  */
-export function scaleQuadToMinEdge(pts, minEdgePx = 78, maxBoost = 2.6) {
+export function scaleQuadToMinEdge(pts, minEdgePx = 78, maxBoost = 2.8) {
   if (minEdgePx <= 0) return pts;
   const m = quadMetrics(pts);
   if (m.avgEdge < 4 || m.avgEdge >= minEdgePx) {
@@ -161,7 +161,7 @@ export function isStrictlyConvexQuad(pts) {
  * onto arbitrary convex quad [q0, q1, q2, q3] in screen coordinates.
  *
  * Uses Paul Heckbert's closed-form unit-square-to-quad projective homography.
- * Returns null if the quad is degenerate or non-convex.
+ * Returns null if the quad is degenerate.
  *
  * @param {number} size
  * @param {Array<{x: number, y: number}>} rawPts
@@ -172,7 +172,6 @@ export function computeMatrix3d(size, rawPts) {
 
   const pts = ensureClockwise(rawPts);
   if (!isStrictlyConvexQuad(pts)) {
-    // Graceful axis-aligned fallback if a noisy frame produces a non-convex quad
     const m = quadMetrics(pts);
     const w = Math.max(m.width, 20);
     const h = Math.max(m.height, 20);
@@ -194,7 +193,6 @@ export function computeMatrix3d(size, rawPts) {
   const g = (dx3 * dy2 - dx2 * dy3) / det;
   const h = (dx1 * dy3 - dx3 * dy1) / det;
 
-  // Guard against vanishing line intersecting the quad interior
   if (1 + g <= 0.05 || 1 + h <= 0.05 || 1 + g + h <= 0.05) {
     const m = quadMetrics(pts);
     const w = Math.max(m.width, 20);
@@ -227,46 +225,60 @@ export function computeMatrix3d(size, rawPts) {
 }
 
 /**
- * Map a point from a captured scan canvas back to stage viewport coordinates,
- * accounting for `object-fit: cover` and optional software digital crop zoom.
+ * Compute the exact rectangle in source video pixels that is visible inside the stage,
+ * accounting for `object-fit: cover` and CSS digital zoom around center.
  *
- * @param {number} px - X in scan canvas pixels
- * @param {number} py - Y in scan canvas pixels
- * @param {object} meta
- * @param {number} meta.scanW - scan canvas width
- * @param {number} meta.scanH - scan canvas height
- * @param {number} meta.cropX - source video crop left in video pixels
- * @param {number} meta.cropY - source video crop top in video pixels
- * @param {number} meta.cropW - source video crop width in video pixels
- * @param {number} meta.cropH - source video crop height in video pixels
- * @param {number} meta.videoW - full videoWidth
- * @param {number} meta.videoH - full videoHeight
- * @param {number} meta.stageW - stage element clientWidth
- * @param {number} meta.stageH - stage element clientHeight
- * @param {number} meta.digitalZoom - CSS scale factor applied to the video preview (>= 1)
+ * @param {number} videoW
+ * @param {number} videoH
+ * @param {number} stageW
+ * @param {number} stageH
+ * @param {number} [digitalZoom=1]
  */
-export function mapScanPointToStage(px, py, meta) {
-  // 1. Scan canvas pixel -> full video pixel
-  const vx = meta.cropX + (px / meta.scanW) * meta.cropW;
-  const vy = meta.cropY + (py / meta.scanH) * meta.cropH;
+export function computeVisibleVideoRect(videoW, videoH, stageW, stageH, digitalZoom = 1) {
+  const coverScale = Math.max(stageW / videoW, stageH / videoH);
+  const totalScale = coverScale * (digitalZoom || 1);
+  const visW = stageW / totalScale;
+  const visH = stageH / totalScale;
+  const visX = (videoW - visW) * 0.5;
+  const visY = (videoH - visH) * 0.5;
+  return { visX, visY, visW, visH, totalScale };
+}
 
-  // 2. Full video pixel -> unzoomed object-fit:cover stage pixel
-  const coverScale = Math.max(meta.stageW / meta.videoW, meta.stageH / meta.videoH);
-  const offsetX = (meta.stageW - meta.videoW * coverScale) * 0.5;
-  const offsetY = (meta.stageH - meta.videoH * coverScale) * 0.5;
-
-  const ux = vx * coverScale + offsetX;
-  const uy = vy * coverScale + offsetY;
-
-  // 3. Apply digital zoom around stage center (matches video CSS scale(digitalZoom))
-  const z = meta.digitalZoom || 1;
-  if (z === 1) {
-    return { x: ux, y: uy };
-  }
-  const cx = meta.stageW * 0.5;
-  const cy = meta.stageH * 0.5;
+/**
+ * Map a video pixel coordinate to stage viewport pixels.
+ * @param {number} vx
+ * @param {number} vy
+ * @param {{ visX: number, visY: number, totalScale: number }} vis
+ */
+export function videoPointToStage(vx, vy, vis) {
   return {
-    x: cx + (ux - cx) * z,
-    y: cy + (uy - cy) * z,
+    x: (vx - vis.visX) * vis.totalScale,
+    y: (vy - vis.visY) * vis.totalScale,
   };
+}
+
+/**
+ * Map a stage viewport pixel coordinate back to source video pixels.
+ * @param {number} sx
+ * @param {number} sy
+ * @param {{ visX: number, visY: number, totalScale: number }} vis
+ */
+export function stagePointToVideo(sx, sy, vis) {
+  return {
+    x: vis.visX + sx / vis.totalScale,
+    y: vis.visY + sy / vis.totalScale,
+  };
+}
+
+/**
+ * Map a point detected inside a cropped scan patch back to stage viewport coordinates.
+ * @param {number} px - X in patch canvas pixels
+ * @param {number} py - Y in patch canvas pixels
+ * @param {{ cropX: number, cropY: number, cropW: number, cropH: number, scanW: number, scanH: number }} patch
+ * @param {{ visX: number, visY: number, totalScale: number }} vis
+ */
+export function mapPatchPointToStage(px, py, patch, vis) {
+  const vx = patch.cropX + (px / patch.scanW) * patch.cropW;
+  const vy = patch.cropY + (py / patch.scanH) * patch.cropH;
+  return videoPointToStage(vx, vy, vis);
 }
