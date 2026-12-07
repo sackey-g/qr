@@ -209,7 +209,7 @@ export class SpatialQrTracker {
     const quadEl = document.createElement('button');
     quadEl.type = 'button';
     quadEl.className = 'qr-quad';
-    quadEl.setAttribute('aria-label', `${parsed.badge}: ${parsed.label}`);
+    quadEl.setAttribute('aria-label', parsed.label);
     quadEl.style.width = `${QUAD_BASE_SIZE}px`;
     quadEl.style.height = `${QUAD_BASE_SIZE}px`;
 
@@ -223,15 +223,11 @@ export class SpatialQrTracker {
     captionEl.className = 'qr-caption';
     captionEl.setAttribute('aria-label', parsed.label);
 
-    const badgeSpan = document.createElement('span');
-    badgeSpan.className = 'qr-caption-badge';
-    badgeSpan.textContent = parsed.badge;
-
     const textSpan = document.createElement('span');
     textSpan.className = 'qr-caption-text';
     textSpan.textContent = parsed.label;
 
-    captionEl.append(badgeSpan, textSpan);
+    captionEl.append(textSpan);
 
     const handleActivate = (ev) => {
       ev.stopPropagation();

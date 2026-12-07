@@ -46,7 +46,6 @@ const els = {
 
   sheetBackdrop: document.getElementById('sheet-backdrop'),
   actionSheet: document.getElementById('action-sheet'),
-  sheetBadge: document.getElementById('sheet-badge'),
   sheetTitle: document.getElementById('sheet-title'),
   sheetQrCanvas: document.getElementById('sheet-qr-canvas'),
   sheetPayload: document.getElementById('sheet-payload'),
@@ -101,7 +100,7 @@ let toastTimer = 0;
 const tracker = new SpatialQrTracker({
   layerEl: els.qrLayer,
   onSelect(item) {
-    if (state.instantOpen && item.parsed.type === 'url' && item.parsed.canOpen) {
+    if (state.instantOpen && item.parsed.canOpen && item.parsed.href) {
       window.open(item.parsed.href, '_blank', 'noopener,noreferrer');
       return;
     }
@@ -653,10 +652,6 @@ function renderHistoryList() {
     const top = document.createElement('div');
     top.className = 'history-top';
 
-    const badge = document.createElement('span');
-    badge.className = 'qr-caption-badge';
-    badge.textContent = entry.parsed.badge;
-
     const label = document.createElement('span');
     label.className = 'history-label';
     label.textContent = entry.parsed.label;
@@ -665,7 +660,7 @@ function renderHistoryList() {
     time.className = 'history-time';
     time.textContent = entry.timeLabel;
 
-    top.append(badge, label, time);
+    top.append(label, time);
 
     const sub = document.createElement('div');
     sub.className = 'history-sub';
@@ -688,7 +683,6 @@ function openActionSheet(item) {
   tracker.setFrozen(true);
 
   const { parsed, raw } = item;
-  els.sheetBadge.textContent = parsed.badge;
   els.sheetTitle.textContent = parsed.label;
   renderQrToCanvas(els.sheetQrCanvas, raw, { pixelSize: 180, quietModules: 2 });
 
@@ -724,6 +718,7 @@ function openActionSheet(item) {
     els.btnOpenLink.textContent = '開く';
     els.sheetActions.classList.remove('is-single');
   } else {
+    els.btnOpenLink.removeAttribute('href');
     els.btnOpenLink.hidden = true;
     els.sheetActions.classList.add('is-single');
   }
