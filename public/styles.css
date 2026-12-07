@@ -370,18 +370,18 @@ a:focus-visible {
   left: 0;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  max-width: min(260px, calc(100% - 20px));
-  padding: 5px 11px;
+  gap: 5px;
+  max-width: 124px;
+  padding: 4px 8px;
   border-radius: var(--radius-pill);
   background: var(--caption-bg);
   border: 1px solid var(--caption-border);
   color: var(--text);
-  font-size: 12px;
+  font-size: 11px;
   line-height: 1.2;
   pointer-events: auto;
   will-change: transform, opacity;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
   touch-action: manipulation;
 }
 
